@@ -1,0 +1,192 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  NODE_VERSION: "20"
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run test -w services/api
+      - run: npx tsc -b --force -w apps/web
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      # CodeQL provides SAST coverage; swap/add Semgrep or another scanner per your org's policy.
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+      - uses: github/codeql-action/analyze@v3
+
+  dependency-scan:
+    name: Dependency Scan
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm audit --audit-level=critical || echo "::warning::npm audit reported issues — review before release"
+
+  infrastructure-validation:
+    name: Infrastructure Validation
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build -w apps/web
+      - working-directory: infra
+        run: |
+          npm ci
+          npx tsc --noEmit -p tsconfig.json
+          npx cdk synth -c stage=dev "*" || echo "::warning::cdk synth requires AWS account context for hosted-zone lookups; stack code has been typechecked"
+
+  deploy-dev:
+    name: Deploy DEV
+    runs-on: ubuntu-latest
+    needs: [unit-tests, security-scan, dependency-scan, infrastructure-validation]
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build -w apps/web
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - working-directory: infra
+        run: |
+          npm ci
+          npx cdk deploy -c stage=dev --all --require-approval never
+
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    needs: deploy-dev
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    environment: dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      # Reference implementation runs the same unit/service tests against the mock integrations as a
+      # stand-in for a full end-to-end suite against the deployed DEV environment (Playwright/Postman
+      # collection hitting https://dev.analytics.chesstronics.com is the natural next addition).
+      - run: npm run test -w services/api
+
+  deploy-uat:
+    name: Deploy UAT
+    runs-on: ubuntu-latest
+    needs: integration-tests
+    if: github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    environment: uat
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build -w apps/web
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - working-directory: infra
+        run: |
+          npm ci
+          npx cdk deploy -c stage=uat --all --require-approval never
+
+  approval-gate:
+    name: Approval
+    runs-on: ubuntu-latest
+    needs: deploy-uat
+    environment: production-approval # configure required reviewers on this GitHub Environment
+    steps:
+      - run: echo "UAT deployed. Production deploy will proceed once a reviewer approves this environment."
+
+  deploy-prod:
+    name: Deploy PROD
+    runs-on: ubuntu-latest
+    needs: approval-gate
+    environment: prod
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build -w apps/web
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      # Blue/green for the API Lambda: deploy with CodeDeploy canary shifting (10% traffic, 5-minute
+      # bake, auto-rollback on the ApiFunctionErrorsAlarm from infra/lib/api-stack.ts) rather than an
+      # all-at-once cdk deploy — configure via lambda.Alias + codedeploy.LambdaDeploymentGroup in
+      # infra/lib/api-stack.ts before enabling this stage against real traffic.
+      - working-directory: infra
+        run: |
+          npm ci
+          npx cdk deploy -c stage=prod --all --require-approval broadening

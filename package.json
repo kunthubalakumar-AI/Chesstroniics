@@ -1,0 +1,26 @@
+{
+  "name": "chesstronics-platform",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Chesstronics Franchise Financial Settlement & Analytics Platform",
+  "workspaces": [
+    "apps/*",
+    "services/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:api": "npm run dev -w services/api",
+    "dev:web": "npm run dev -w apps/web",
+    "build": "npm run build -w packages/shared && npm run build -w services/api && npm run build -w apps/web",
+    "test": "npm run test -w services/api && npm run test -w apps/web",
+    "lint": "npm run lint -w services/api && npm run lint -w apps/web",
+    "db:migrate": "npm run db:migrate -w services/api",
+    "db:seed": "npm run db:seed -w services/api"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.4"
+  }
+}
